@@ -12,6 +12,36 @@ const DEFAULT_FORMS_ENDPOINT = 'https://yopi-forms.lifeflow-darius.workers.dev';
 export const FORMS_ENDPOINT =
   (import.meta.env.VITE_FORMS_ENDPOINT ?? '').trim() || DEFAULT_FORMS_ENDPOINT;
 
+export const DEFAULT_POST_TIMEOUT_MS = 15000;
+
+/** detect AbortController / fetch timeout errors cleanly */
+export function isTimeoutError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null || !('name' in error)) return false;
+  const { name } = error as { name?: unknown };
+  return name === 'AbortError' || name === 'TimeoutError';
+}
+
+/** post json with an abort timeout so stuck requests fail predictably */
+export async function postJsonWithTimeout(
+  url: string,
+  body: unknown,
+  timeoutMs = DEFAULT_POST_TIMEOUT_MS
+): Promise<Response> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    return await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 export type DiscordLookupResult =
   | { ok: true; id: string; username: string }
   | { ok: false; reason: 'not_found' | 'unavailable' | 'invalid' };
