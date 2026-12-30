@@ -10,12 +10,14 @@ import {
   Clock,
   Code2,
   Copy,
+  ExternalLink,
   FileText,
   Globe,
   HelpCircle,
   Loader2,
   Lock,
   RotateCcw,
+  Search,
   Send,
   Trash2,
 } from 'lucide-react';
@@ -32,10 +34,16 @@ import {
 } from '../forms/types';
 import { validateAppealForm, validateHandle, validateModForm } from '../forms/validation';
 import {
+  checkApplicationStatus,
   describeErrorResponse,
+  extractTrackingCode,
   isTimeoutError,
+  normalizeTrackingCode,
   postJsonWithTimeout,
   resolveDiscordUsername,
+  TRACKING_CODE_RE,
+  type ApplicationStatusResult,
+  type ApplicationStatusValue,
 } from '../forms/endpoint';
 import { HANDLE_FEEDBACK, isDiscordId, normalizeDiscordHandle } from '../forms/handle';
 import { buildPayloads } from '../forms/payloads';
@@ -47,6 +55,47 @@ const COOLDOWN_SECONDS = 5;
 const DRAFT_KEYS: Record<FormMode, string> = {
   mod: 'yopi-draft-mod',
   appeal: 'yopi-draft-appeal',
+};
+const TRACKING_KEYS: Record<FormMode, string> = {
+  mod: 'yopi-tracking-mod',
+  appeal: 'yopi-tracking-appeal',
+};
+
+const STATUS_META: Record<
+  ApplicationStatusValue,
+  { pillClass: string; label: string; message: string; liveDot?: boolean }
+> = {
+  pending: {
+    pillClass: 'pill-neutral',
+    label: 'pending',
+    message: 'waiting for staff review.',
+  },
+  under_review: {
+    pillClass: 'pill-fish',
+    label: 'under review',
+    message: 'staff are reviewing your submission.',
+  },
+  accepted: {
+    pillClass: 'pill-yellow',
+    label: 'accepted',
+    message: 'accepted.',
+    liveDot: true,
+  },
+  rejected: {
+    pillClass: 'pill-brown',
+    label: 'not accepted',
+    message: 'not accepted.',
+  },
+};
+
+const STATUS_ERROR_MESSAGES: Record<
+  Extract<ApplicationStatusResult, { ok: false }>['reason'],
+  string
+> = {
+  invalid_code: 'enter a valid tracking code (like yopi-m-… or yopi-a-…).',
+  not_found: 'no submission found for that code (codes expire after 90 days).',
+  rate_limited: 'too many checks. wait a minute and try again.',
+  unavailable: 'status check is not available right now.',
 };
 
 type HandleCheckState =
@@ -150,6 +199,49 @@ function clearDraftStorage(key: string): void {
   } catch {
     // ignore storage errors
   }
+}
+
+function loadSavedTrackingCode(mode: FormMode): string {
+  try {
+    const raw = window.localStorage.getItem(TRACKING_KEYS[mode]);
+    if (!raw) return '';
+    const normalized = normalizeTrackingCode(raw);
+    return TRACKING_CODE_RE.test(normalized) ? normalized : '';
+  } catch {
+    return '';
+  }
+}
+
+function saveTrackingCode(mode: FormMode, code: string): void {
+  try {
+    const normalized = normalizeTrackingCode(code);
+    if (TRACKING_CODE_RE.test(normalized)) {
+      window.localStorage.setItem(TRACKING_KEYS[mode], normalized);
+    }
+  } catch {
+    // ignore storage quota / privacy mode errors
+  }
+}
+
+function clearSavedTrackingCode(mode: FormMode): void {
+  try {
+    window.localStorage.removeItem(TRACKING_KEYS[mode]);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function formatStatusTimestamp(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso.toLowerCase();
+  return date
+    .toLocaleString([], {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    })
+    .toLowerCase();
 }
 
 function buildSummaryEntries(
@@ -262,10 +354,23 @@ export function FormsPortal({ mode }: { mode: FormMode }) {
   const [previewFormat, setPreviewFormat] = useState<WebhookFormat>(siteConfig.webhooks.format);
   const [copiedJson, setCopiedJson] = useState(false);
 
+  const [submittedTrackingCode, setSubmittedTrackingCode] = useState<string | null>(null);
+  const [copiedTrackingCode, setCopiedTrackingCode] = useState(false);
+  const [savedTrackingCode, setSavedTrackingCode] = useState<string>(() =>
+    loadSavedTrackingCode(mode)
+  );
+  const [statusCodeInput, setStatusCodeInput] = useState<string>(() =>
+    loadSavedTrackingCode(mode)
+  );
+  const [statusChecking, setStatusChecking] = useState(false);
+  const [statusResult, setStatusResult] = useState<ApplicationStatusResult | null>(null);
+
   const cooldown = useCooldown();
   const formRef = useRef<HTMLFormElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const trackingCopyTimerRef = useRef<number | null>(null);
   const checkSeqRef = useRef(0);
+  const statusCheckSeqRef = useRef(0);
   const prevModeRef = useRef<FormMode>(mode);
 
   useEffect(() => {
@@ -282,6 +387,8 @@ export function FormsPortal({ mode }: { mode: FormMode }) {
     if (prevModeRef.current === mode) return;
     prevModeRef.current = mode;
     checkSeqRef.current += 1;
+    statusCheckSeqRef.current += 1;
+    const saved = loadSavedTrackingCode(mode);
     setErrors({});
     setSubmitError(null);
     setSubmission(null);
@@ -291,12 +398,25 @@ export function FormsPortal({ mode }: { mode: FormMode }) {
     setShowIdHelper(false);
     setHandleCheck({ status: 'idle' });
     setCopiedJson(false);
+    setSubmittedTrackingCode(null);
+    setCopiedTrackingCode(false);
+    if (trackingCopyTimerRef.current !== null) {
+      window.clearTimeout(trackingCopyTimerRef.current);
+      trackingCopyTimerRef.current = null;
+    }
+    setSavedTrackingCode(saved);
+    setStatusCodeInput(saved);
+    setStatusChecking(false);
+    setStatusResult(null);
   }, [mode]);
 
   useEffect(() => {
     return () => {
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
+      }
+      if (trackingCopyTimerRef.current !== null) {
+        window.clearTimeout(trackingCopyTimerRef.current);
       }
     };
   }, []);
@@ -473,6 +593,8 @@ export function FormsPortal({ mode }: { mode: FormMode }) {
       setPreviewFormat(siteConfig.webhooks.format);
       setSubmittedSummary([]);
       setShowSummary(false);
+      setSubmittedTrackingCode(null);
+      setCopiedTrackingCode(false);
       setSubmission({
         form: mode,
         mode: 'preview',
@@ -510,6 +632,28 @@ export function FormsPortal({ mode }: { mode: FormMode }) {
         }
         setSubmitError({ message: info.message, corsHint: false });
         return;
+      }
+
+      let replyData: unknown = null;
+      try {
+        replyData = await response.json();
+      } catch {
+        // old worker may return empty/text
+      }
+      const trackingCode = extractTrackingCode(replyData);
+      setCopiedTrackingCode(false);
+      if (trackingCopyTimerRef.current !== null) {
+        window.clearTimeout(trackingCopyTimerRef.current);
+        trackingCopyTimerRef.current = null;
+      }
+      if (trackingCode) {
+        saveTrackingCode(mode, trackingCode);
+        setSubmittedTrackingCode(trackingCode);
+        setSavedTrackingCode(trackingCode);
+        setStatusCodeInput(trackingCode);
+        setStatusResult(null);
+      } else {
+        setSubmittedTrackingCode(null);
       }
 
       const summarySnapshot = buildSummaryEntries(mode, modValues, appealValues);
@@ -576,6 +720,50 @@ export function FormsPortal({ mode }: { mode: FormMode }) {
     setSubmitError(null);
     setShowJsonPreview(false);
     setCopiedJson(false);
+    setSubmittedTrackingCode(null);
+    setCopiedTrackingCode(false);
+    if (trackingCopyTimerRef.current !== null) {
+      window.clearTimeout(trackingCopyTimerRef.current);
+      trackingCopyTimerRef.current = null;
+    }
+  };
+
+  const handleCopyTrackingCode = async () => {
+    if (!submittedTrackingCode) return;
+    const ok = await copyText(submittedTrackingCode);
+    if (ok) {
+      setCopiedTrackingCode(true);
+      if (trackingCopyTimerRef.current !== null) {
+        window.clearTimeout(trackingCopyTimerRef.current);
+      }
+      trackingCopyTimerRef.current = window.setTimeout(() => {
+        setCopiedTrackingCode(false);
+      }, 2200);
+    }
+  };
+
+  const handleCheckStatus = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!isEndpointConfigured || !isCustomBotMode || statusChecking) return;
+
+    const seq = ++statusCheckSeqRef.current;
+    setStatusChecking(true);
+    setStatusResult(null);
+
+    const result = await checkApplicationStatus(activeEndpointUrl, statusCodeInput);
+    if (statusCheckSeqRef.current !== seq) return;
+
+    setStatusResult(result);
+    setStatusChecking(false);
+  };
+
+  const handleForgetTrackingCode = () => {
+    statusCheckSeqRef.current += 1;
+    clearSavedTrackingCode(mode);
+    setSavedTrackingCode('');
+    setStatusCodeInput('');
+    setStatusChecking(false);
+    setStatusResult(null);
   };
 
   const idHelperPanelId = `${baseId}-userid-helper`;
@@ -695,6 +883,35 @@ export function FormsPortal({ mode }: { mode: FormMode }) {
                       </p>
                     </div>
                   </div>
+
+                  {submission.mode === 'live' && submittedTrackingCode && (
+                    <div className="forms-tracking-box">
+                      <span className="forms-tracking-label">tracking code</span>
+                      <div className="forms-tracking-row">
+                        <code className="forms-tracking-code mono">{submittedTrackingCode}</code>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={handleCopyTrackingCode}
+                        >
+                          {copiedTrackingCode ? (
+                            <>
+                              <Check size={14} aria-hidden="true" />
+                              <span>copied</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy size={14} aria-hidden="true" />
+                              <span>copy code</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                      <p className="forms-tracking-hint">
+                        save this code to check your status here anytime.
+                      </p>
+                    </div>
+                  )}
 
                   <div className="forms-result-controls">
                     {submission.mode === 'preview' ? (
@@ -1424,6 +1641,127 @@ export function FormsPortal({ mode }: { mode: FormMode }) {
                 </div>
               </div>
             </div>
+
+            {isEndpointConfigured && isCustomBotMode && (
+              <div className="card-subtle forms-side-card">
+                <h3 className="forms-side-title">
+                  <Search size={17} style={{ color: 'var(--accent-brown)' }} aria-hidden="true" />
+                  <span>check status</span>
+                </h3>
+
+                <form className="forms-status-form" onSubmit={handleCheckStatus} noValidate>
+                  <label htmlFor={`${baseId}-${mode}-status-code`} className="label">
+                    tracking code
+                  </label>
+                  <div className="forms-status-row">
+                    <input
+                      id={`${baseId}-${mode}-status-code`}
+                      name="trackingCode"
+                      type="text"
+                      autoComplete="off"
+                      spellCheck={false}
+                      placeholder={`yopi-${mode === 'mod' ? 'm' : 'a'}-…`}
+                      className="input mono forms-status-input"
+                      value={statusCodeInput}
+                      onChange={(e) => {
+                        statusCheckSeqRef.current += 1;
+                        setStatusChecking(false);
+                        setStatusCodeInput(e.target.value);
+                        setStatusResult(null);
+                      }}
+                    />
+                    <button
+                      type="submit"
+                      className="btn btn-secondary btn-sm forms-check-btn"
+                      disabled={statusChecking || !statusCodeInput.trim()}
+                    >
+                      {statusChecking ? (
+                        <>
+                          <Loader2 size={14} className="forms-spinner" aria-hidden="true" />
+                          <span>checking…</span>
+                        </>
+                      ) : (
+                        <span>check</span>
+                      )}
+                    </button>
+                  </div>
+
+                  {savedTrackingCode && (
+                    <div className="forms-status-saved">
+                      <span>
+                        {normalizeTrackingCode(statusCodeInput) === savedTrackingCode
+                          ? 'saved from your last submission'
+                          : 'saved code stored in this browser'}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm forms-status-forget"
+                        onClick={handleForgetTrackingCode}
+                      >
+                        forget
+                      </button>
+                    </div>
+                  )}
+                </form>
+
+                {statusResult && (
+                  <div aria-live="polite">
+                    {statusResult.ok ? (
+                      (() => {
+                        const meta = STATUS_META[statusResult.status];
+                        return (
+                          <div className="forms-status-result" role="status">
+                            <div className="forms-status-result-head">
+                              <span className={`pill ${meta.pillClass}`}>
+                                {meta.liveDot && (
+                                  <span
+                                    className="status-dot status-dot-live"
+                                    aria-hidden="true"
+                                  />
+                                )}
+                                {meta.label}
+                              </span>
+                              <span className="forms-status-updated mono">
+                                updated {formatStatusTimestamp(statusResult.updatedAt)}
+                              </span>
+                            </div>
+
+                            <p className="forms-status-message">{meta.message}</p>
+
+                            {(statusResult.status === 'accepted' ||
+                              statusResult.status === 'rejected') &&
+                              statusResult.publicNote && (
+                                <p className="forms-status-note">{statusResult.publicNote}</p>
+                              )}
+
+                            {statusResult.status === 'accepted' && statusResult.inviteUrl && (
+                              <a
+                                href={statusResult.inviteUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="btn btn-primary btn-sm forms-status-invite"
+                              >
+                                <span>rejoin discord</span>
+                                <ExternalLink size={14} aria-hidden="true" />
+                              </a>
+                            )}
+                          </div>
+                        );
+                      })()
+                    ) : (
+                      <div className="forms-status-error" role="alert">
+                        <AlertCircle
+                          size={15}
+                          className="forms-status-error-icon"
+                          aria-hidden="true"
+                        />
+                        <span>{STATUS_ERROR_MESSAGES[statusResult.reason]}</span>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </aside>
         </div>
       </div>
