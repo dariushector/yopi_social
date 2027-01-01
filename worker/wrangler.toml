@@ -26,3 +26,8 @@ SANTA_CLOSES_AT = "2026-12-26T04:59:59Z"
 # SANTA_CHANNEL_ID = ""
 # optional: comma separated discord user ids to dm. defaults to the server owner.
 # SANTA_RECIPIENT_IDS = ""
+# media team applications (/media). optional: post to a discord channel instead
+# of dms. the bot needs view channel + send messages there.
+# MEDIA_CHANNEL_ID = ""
+# optional: comma separated discord user ids to dm. defaults to the server owner.
+# MEDIA_RECIPIENT_IDS = ""

@@ -1,9 +1,9 @@
 # yopi
 
-the website for the **yopi** discord server: minecraft, giveaways, events, nun (custom discord status), letters to santa, mod applications, ban appeals, rules and team.
+the website for the **yopi** discord server: minecraft, giveaways, events, nun (custom discord status), letters to santa, mod applications, media team applications, ban appeals, rules and team.
 
 react 18 + typescript + vite 6 + react-router. no database. a small cloudflare worker serves the live discord data.
-one endless scroll, ten sections, one config file, deployed to github pages at **https://yopi.social**.
+one endless scroll, eleven sections, one config file, deployed to github pages at **https://yopi.social**.
 
 ## run it locally
 
@@ -32,13 +32,14 @@ npm run preview   # serve the built files
 | `/nun/` | nun — build your own custom discord status (community project) |
 | `/santa/` | letters to santa (limited time) |
 | `/apply/` | mod application |
+| `/media/` | media team application (tiktok + instagram) |
 | `/appeals/` | ban appeal |
 | `/rules/` | chat, voicechat and faq |
 | `/team/` | staff cards |
 
 every url is a real html file (`minecraft/index.html`, `apply/index.html`, ...) listed in `vite.config.ts`, so each one answers 200 with its own title and link preview. unknown urls get `public/404.html`.
 
-each url starts at its own section: `/` opens at home, `/nun/` opens at nun, `/santa/` opens at letters to santa, `/apply/` opens at the mod application, `/appeals/` opens at the ban appeal, and the ten sections stay on the page as one scroll. so no two addresses serve the same first screen, the wheel goes up and down from every section, and scrolling by hand updates the address to the section you are looking at. the menu and the edge arrows move you to another page.
+each url starts at its own section: `/` opens at home, `/nun/` opens at nun, `/santa/` opens at letters to santa, `/apply/` opens at the mod application, `/media/` opens at the media team application, `/appeals/` opens at the ban appeal, and the eleven sections stay on the page as one scroll. so no two addresses serve the same first screen, the wheel goes up and down from every section, and scrolling by hand updates the address to the section you are looking at. the menu and the edge arrows move you to another page.
 
 when you add a page: add it to `SITE_ROUTES` in `src/config/routes.ts` (path, label, title, description), add its section to `SECTIONS` in `src/App.tsx`, add the folder with an `index.html`, and add it to the `input` list in `vite.config.ts`.
 
@@ -122,6 +123,17 @@ the page posts `{ "handle": "...", "wish": "..." }` to `POST https://yopi.yopiso
 
 wishes are capped at 500 characters. each discord user can send one letter every 30 seconds, and each ip address one every 10 seconds. the worker answers `400 invalid_username | invalid_wish`, `403 forbidden_origin`, `404 not_found | not_found_id`, `410 santa_closed`, `429 too_many_letters`, `502 delivery_failed`, or `503 lookup_unavailable | santa_unavailable`.
 
+### media team applications
+
+`/media/` is the application form for the media team: the people who post about yopi on tiktok and instagram. the visitor picks tiktok, instagram, or both, adds the username or profile link for each chosen platform, an optional link to a post they are proud of, and a short note about what they post and what they would make for yopi.
+
+the page posts `{ "handle": "...", "platforms": ["tiktok"], "tiktok": "...", "instagram": "", "example": "...", "about": "..." }` to `POST https://yopi.yopisocial.workers.dev/media` on the `yopi` worker. the worker checks that the handle is a yopi member (the same way as santa) and sends the application to discord with the `yopi-mc` bot:
+
+- if `MEDIA_CHANNEL_ID` is set in `worker/wrangler.toml`, it posts to that channel (the bot needs view channel and send messages there).
+- otherwise it dms the user ids in `MEDIA_RECIPIENT_IDS`, or the server owner when that list is empty.
+
+the note is capped at 600 characters (20 at the minimum) and the optional link at 300. an example link must be an http or https url. each discord user can apply once every 30 seconds, and each ip address once every 10 seconds. the worker answers `400 invalid_username | invalid_application | invalid_json`, `403 forbidden_origin`, `404 not_found | not_found_id`, `429 too_many_applications`, `502 delivery_failed`, or `503 lookup_unavailable | media_unavailable`.
+
 ## live discord data
 
 the home page shows a live online / total member count, and the team cards read names, usernames and avatars from discord.
@@ -131,6 +143,7 @@ both come from the `yopi` cloudflare worker in `worker/`:
 - `GET https://yopi.yopisocial.workers.dev/live` returns `{ online, total, offline, team, ... }`.
 - `GET https://yopi.yopisocial.workers.dev/resolve?username=<handle>` returns `{ ok: true, id, username }` for an exact server username. otherwise it answers `400 invalid_username`, `404 not_found`, or `503 lookup_unavailable`.
 - `POST https://yopi.yopisocial.workers.dev/santa` takes `{ handle, wish }` and sends a letters-to-santa embed to discord. see "letters to santa" above.
+- `POST https://yopi.yopisocial.workers.dev/media` takes `{ handle, platforms, tiktok, instagram, example, about }` and sends a media team application embed to discord. see "media team applications" above.
 - the count tries the bot count first, then falls back to the public invite `discord.gg/yopi`.
 - team profiles and username lookups need the bot token as the worker secret `DISCORD_BOT_TOKEN`:
 
@@ -175,7 +188,7 @@ src/
   components/
     minecraft/artwork.tsx     feature icons + gallery svg art
     *.tsx                     one file per page section
-  styles/                     portal.css, community.css, forms.css, santa.css, nun.css
+  styles/                     portal.css, community.css, forms.css, santa.css, nun.css, media.css
 ```
 
 ## known issues

@@ -18,6 +18,7 @@ export default defineConfig({
         nun: page('./nun/index.html'),
         santa: page('./santa/index.html'),
         apply: page('./apply/index.html'),
+        media: page('./media/index.html'),
         appeals: page('./appeals/index.html'),
         rules: page('./rules/index.html'),
         team: page('./team/index.html'),

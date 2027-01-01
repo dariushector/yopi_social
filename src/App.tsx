@@ -12,6 +12,7 @@ import { GiveawaysSection } from './components/GiveawaysSection';
 import { EventsSchedule } from './components/EventsSchedule';
 import { NunPortal } from './components/NunPortal';
 import { SantaPortal } from './components/SantaPortal';
+import { MediaPortal } from './components/MediaPortal';
 import { FormsPortal } from './components/FormsPortal';
 import { RulesFaqStaff } from './components/RulesFaqStaff';
 import { SITE_ROUTES, blockId, normalizePath } from './config/routes';
@@ -31,6 +32,7 @@ const SECTIONS = [
   { path: '/nun', node: <NunPortal /> },
   { path: '/santa', node: <SantaPortal /> },
   { path: '/apply', node: <FormsPortal mode="mod" /> },
+  { path: '/media', node: <MediaPortal /> },
   { path: '/appeals', node: <FormsPortal mode="appeal" /> },
   { path: '/rules', node: <RulesFaqStaff show="rules" /> },
   { path: '/team', node: <RulesFaqStaff show="team" /> },

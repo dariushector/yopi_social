@@ -13,6 +13,11 @@
  *   configured discord channel, or by dm to the recipients (the server owner
  *   by default). closed after SANTA_CLOSES_AT.
  *
+ * POST /media
+ *   receives a media team application { handle, platforms, tiktok, instagram,
+ *   example, about } and sends it privately to the configured discord channel,
+ *   or by dm to the recipients (the server owner by default).
+ *
  * the counts use the public discord invite, so they work without a secret.
  * the team list uses the bot token and only returns the members that match
  * TEAM_USER_IDS, TEAM_HANDLES or TEAM_ROLE_IDS. the username lookup also uses
@@ -30,6 +35,8 @@ interface Env {
   SANTA_CHANNEL_ID?: string;
   SANTA_RECIPIENT_IDS?: string;
   SANTA_CLOSES_AT?: string;
+  MEDIA_CHANNEL_ID?: string;
+  MEDIA_RECIPIENT_IDS?: string;
 }
 
 type TeamStatus = 'ok' | 'not_configured' | 'missing_token' | 'discord_error';
@@ -100,6 +107,17 @@ const SANTA_COOLDOWN_SECONDS = 30;
 const SANTA_IP_COOLDOWN_SECONDS = 10;
 const MAX_SANTA_WISH_LENGTH = 500;
 const SANTA_EMBED_COLOR = 0xb83a2e;
+const MEDIA_COOLDOWN_PREFIX = `${CACHE_BASE}/media-cooldown/v1`;
+const MEDIA_IP_COOLDOWN_PREFIX = `${CACHE_BASE}/media-ip-cooldown/v1`;
+const MEDIA_COOLDOWN_SECONDS = 30;
+const MEDIA_IP_COOLDOWN_SECONDS = 10;
+const MIN_MEDIA_ABOUT_LENGTH = 20;
+const MAX_MEDIA_ABOUT_LENGTH = 600;
+const MAX_MEDIA_PROFILE_LENGTH = 120;
+const MAX_MEDIA_EXAMPLE_LENGTH = 300;
+const MEDIA_EMBED_COLOR = 0xb35c44;
+const MEDIA_PLATFORMS = ['tiktok', 'instagram'] as const;
+type MediaPlatform = (typeof MEDIA_PLATFORMS)[number];
 const USER_AGENT = 'yopi-site (https://yopi.social, 1.0)';
 
 function list(value: string | undefined): string[] {
@@ -585,7 +603,7 @@ async function fetchGuildOwnerId(env: Env, token: string): Promise<string> {
   }
 }
 
-async function resolveSantaUser(
+async function resolveGuildUser(
   env: Env,
   token: string,
   handle: string,
@@ -603,7 +621,7 @@ async function resolveSantaUser(
     );
     if (response.status === 404) return { user: null, error: 'not_found_id' };
     if (!response.ok) {
-      console.warn(`santa_member_lookup_failed ${response.status}`);
+      console.warn(`member_lookup_failed ${response.status}`);
       return { user: null, error: 'unavailable' };
     }
     const member = (await response.json()) as DiscordMember;
@@ -626,15 +644,15 @@ async function sendDiscordMessage(
       headers: { ...discordHeaders(token), 'Content-Type': 'application/json' },
       body: JSON.stringify(message),
     });
-    if (!response.ok) console.warn(`santa_message_failed ${response.status}`);
+    if (!response.ok) console.warn(`discord_message_failed ${response.status}`);
     return response.ok;
   } catch {
-    console.warn('santa_message_network');
+    console.warn('discord_message_network');
     return false;
   }
 }
 
-async function sendSantaDm(
+async function sendDiscordDm(
   token: string,
   recipientId: string,
   message: Record<string, unknown>,
@@ -646,26 +664,140 @@ async function sendSantaDm(
       body: JSON.stringify({ recipient_id: recipientId }),
     });
     if (!response.ok) {
-      console.warn(`santa_dm_channel_failed ${response.status}`);
+      console.warn(`discord_dm_channel_failed ${response.status}`);
       return false;
     }
     const dm = (await response.json()) as { id?: string };
     if (!dm.id) return false;
     return sendDiscordMessage(token, dm.id, message);
   } catch {
-    console.warn('santa_dm_network');
+    console.warn('discord_dm_network');
     return false;
   }
 }
 
-async function handleSantaLetter(request: Request, env: Env, headers: Headers): Promise<Response> {
-  const origin = request.headers.get('Origin');
-  if (origin) {
-    const allowed = list(env.ALLOWED_ORIGINS);
-    if (!allowed.includes(origin) && !allowed.includes('*')) {
-      return json({ ok: false, error: 'forbidden_origin' }, 403, headers);
-    }
+/** post a staff-bound message to the configured channel, or dm the recipients. */
+async function deliverStaffMessage(
+  env: Env,
+  token: string,
+  message: Record<string, unknown>,
+  channelSetting: string | undefined,
+  recipientsSetting: string | undefined,
+): Promise<boolean> {
+  const configuredChannel = (channelSetting ?? '').trim();
+  const channelId = isDiscordSnowflake(configuredChannel) ? configuredChannel : '';
+  if (configuredChannel && !channelId) console.warn('staff_invalid_channel');
+
+  if (channelId) {
+    return sendDiscordMessage(token, channelId, message);
   }
+
+  const targets = list(recipientsSetting);
+  if (targets.length === 0) {
+    const ownerId = await fetchGuildOwnerId(env, token);
+    if (ownerId) targets.push(ownerId);
+  }
+
+  let delivered = false;
+  for (const targetId of targets) {
+    if (!isDiscordSnowflake(targetId)) continue;
+    if (await sendDiscordDm(token, targetId, message)) delivered = true;
+  }
+  return delivered;
+}
+
+interface CooldownCheck {
+  retryAfter: number;
+  cooldownKey: string;
+  ipKey: string;
+}
+
+/** one post per user and per ip, with separate keys for each form. */
+async function checkCooldown(
+  request: Request,
+  userId: string,
+  userPrefix: string,
+  ipPrefix: string,
+  userSeconds: number,
+  ipSeconds: number,
+): Promise<CooldownCheck> {
+  const cooldownKey = `${userPrefix}/${userId}`;
+  const ip = (request.headers.get('CF-Connecting-IP') ?? '').trim();
+  const ipKey = ip ? `${ipPrefix}/${hashKey(ip)}` : '';
+  const now = Date.now();
+  const userRecent = await readCache<{ at: number }>(cooldownKey);
+  const ipRecent = ipKey ? await readCache<{ at: number }>(ipKey) : null;
+  const userWait = userRecent ? userSeconds * 1000 - (now - userRecent.at) : 0;
+  const ipWait = ipRecent ? ipSeconds * 1000 - (now - ipRecent.at) : 0;
+  const waitMs = Math.max(userWait, ipWait);
+  return {
+    retryAfter: waitMs > 0 ? Math.max(1, Math.ceil(waitMs / 1000)) : 0,
+    cooldownKey,
+    ipKey,
+  };
+}
+
+async function saveCooldown(
+  check: CooldownCheck,
+  userSeconds: number,
+  ipSeconds: number,
+): Promise<void> {
+  const at = Date.now();
+  await Promise.all([
+    writeCache(check.cooldownKey, { at }, userSeconds),
+    check.ipKey ? writeCache(check.ipKey, { at }, ipSeconds) : Promise.resolve(),
+  ]);
+}
+
+/** a post rate limit answer, with the retry-after header browsers read. */
+function tooManyResponse(error: string, retryAfter: number, headers: Headers): Response {
+  const out = json({ ok: false, error, retryAfter }, 429, headers);
+  out.headers.set('Retry-After', String(retryAfter));
+  return out;
+}
+
+/** the browser origin must be one of the site origins, when the request sends one. */
+function rejectForeignOrigin(request: Request, env: Env, headers: Headers): Response | null {
+  const origin = request.headers.get('Origin');
+  if (!origin) return null;
+  const allowed = list(env.ALLOWED_ORIGINS);
+  if (allowed.includes(origin) || allowed.includes('*')) return null;
+  return json({ ok: false, error: 'forbidden_origin' }, 403, headers);
+}
+
+/** resolve the sender to a yopi member, or return the answer to send back. */
+async function resolveApplicant(
+  env: Env,
+  token: string,
+  handle: string,
+  unavailableError: string,
+  headers: Headers,
+): Promise<{ user: ResolvedUser } | { response: Response }> {
+  const lookup = await resolveGuildUser(env, token, handle);
+  if (lookup.error === 'invalid_username') {
+    return { response: json({ ok: false, error: 'invalid_username' }, 400, headers) };
+  }
+  if (lookup.error === 'not_found') {
+    return { response: json({ ok: false, error: 'not_found' }, 404, headers) };
+  }
+  if (lookup.error === 'not_found_id') {
+    return { response: json({ ok: false, error: 'not_found_id' }, 404, headers) };
+  }
+  if (lookup.error === 'unavailable' || !lookup.user) {
+    return {
+      response: json(
+        { ok: false, error: isDiscordSnowflake(handle) ? unavailableError : 'lookup_unavailable' },
+        503,
+        headers,
+      ),
+    };
+  }
+  return { user: lookup.user };
+}
+
+async function handleSantaLetter(request: Request, env: Env, headers: Headers): Promise<Response> {
+  const foreignOrigin = rejectForeignOrigin(request, env, headers);
+  if (foreignOrigin) return foreignOrigin;
 
   const rawClosesAt = (env.SANTA_CLOSES_AT ?? '').trim();
   if (rawClosesAt) {
@@ -699,72 +831,173 @@ async function handleSantaLetter(request: Request, env: Env, headers: Headers): 
     return json({ ok: false, error: 'santa_unavailable' }, 503, headers);
   }
 
-  const lookup = await resolveSantaUser(env, token, handle);
-  if (lookup.error === 'invalid_username') {
-    return json({ ok: false, error: 'invalid_username' }, 400, headers);
-  }
-  if (lookup.error === 'not_found') {
-    return json({ ok: false, error: 'not_found' }, 404, headers);
-  }
-  if (lookup.error === 'not_found_id') {
-    return json({ ok: false, error: 'not_found_id' }, 404, headers);
-  }
-  if (lookup.error === 'unavailable' || !lookup.user) {
-    return json(
-      { ok: false, error: isDiscordSnowflake(handle) ? 'santa_unavailable' : 'lookup_unavailable' },
-      503,
-      headers,
-    );
-  }
-  const userId = lookup.user.id;
-  const username = lookup.user.username;
+  const applicant = await resolveApplicant(env, token, handle, 'santa_unavailable', headers);
+  if ('response' in applicant) return applicant.response;
+  const userId = applicant.user.id;
+  const username = applicant.user.username;
 
-  const cooldownKey = `${SANTA_COOLDOWN_PREFIX}/${userId}`;
-  const ip = (request.headers.get('CF-Connecting-IP') ?? '').trim();
-  const ipKey = ip ? `${SANTA_IP_COOLDOWN_PREFIX}/${hashKey(ip)}` : '';
-  const now = Date.now();
-  const userRecent = await readCache<{ at: number }>(cooldownKey);
-  const ipRecent = ipKey ? await readCache<{ at: number }>(ipKey) : null;
-  const userWait = userRecent ? SANTA_COOLDOWN_SECONDS * 1000 - (now - userRecent.at) : 0;
-  const ipWait = ipRecent ? SANTA_IP_COOLDOWN_SECONDS * 1000 - (now - ipRecent.at) : 0;
-  const waitMs = Math.max(userWait, ipWait);
-  if (waitMs > 0) {
-    const retryAfter = Math.max(1, Math.ceil(waitMs / 1000));
-    const out = json({ ok: false, error: 'too_many_letters', retryAfter }, 429, headers);
-    out.headers.set('Retry-After', String(retryAfter));
-    return out;
+  const cooldown = await checkCooldown(
+    request,
+    userId,
+    SANTA_COOLDOWN_PREFIX,
+    SANTA_IP_COOLDOWN_PREFIX,
+    SANTA_COOLDOWN_SECONDS,
+    SANTA_IP_COOLDOWN_SECONDS,
+  );
+  if (cooldown.retryAfter > 0) {
+    return tooManyResponse('too_many_letters', cooldown.retryAfter, headers);
   }
 
   const from = `@${username} · ${userId}`;
   const message = santaMessagePayload(wish, from, new Date().toISOString());
-  const configuredChannel = (env.SANTA_CHANNEL_ID ?? '').trim();
-  const channelId = isDiscordSnowflake(configuredChannel) ? configuredChannel : '';
-  if (configuredChannel && !channelId) console.warn('santa_invalid_channel');
-  let delivered = false;
-
-  if (channelId) {
-    delivered = await sendDiscordMessage(token, channelId, message);
-  } else {
-    const targets = list(env.SANTA_RECIPIENT_IDS);
-    if (targets.length === 0) {
-      const ownerId = await fetchGuildOwnerId(env, token);
-      if (ownerId) targets.push(ownerId);
-    }
-    for (const targetId of targets) {
-      if (!isDiscordSnowflake(targetId)) continue;
-      if (await sendSantaDm(token, targetId, message)) delivered = true;
-    }
-  }
+  const delivered = await deliverStaffMessage(
+    env,
+    token,
+    message,
+    env.SANTA_CHANNEL_ID,
+    env.SANTA_RECIPIENT_IDS,
+  );
 
   if (!delivered) {
     return json({ ok: false, error: 'delivery_failed' }, 502, headers);
   }
 
-  const at = Date.now();
-  await Promise.all([
-    writeCache(cooldownKey, { at }, SANTA_COOLDOWN_SECONDS),
-    ipKey ? writeCache(ipKey, { at }, SANTA_IP_COOLDOWN_SECONDS) : Promise.resolve(),
-  ]);
+  await saveCooldown(cooldown, SANTA_COOLDOWN_SECONDS, SANTA_IP_COOLDOWN_SECONDS);
+  return json({ ok: true }, 200, headers);
+}
+
+function mediaApplicationPayload(
+  application: {
+    platforms: MediaPlatform[];
+    tiktok: string;
+    instagram: string;
+    example: string;
+    about: string;
+  },
+  from: string,
+  submittedAt: string,
+): Record<string, unknown> {
+  const fields: Array<{ name: string; value: string }> = [
+    { name: 'from', value: from },
+    { name: 'platforms', value: application.platforms.join(', ') },
+  ];
+  if (application.platforms.includes('tiktok')) {
+    fields.push({ name: 'tiktok', value: application.tiktok });
+  }
+  if (application.platforms.includes('instagram')) {
+    fields.push({ name: 'instagram', value: application.instagram });
+  }
+  if (application.example) {
+    fields.push({ name: 'example post', value: application.example });
+  }
+
+  return {
+    allowed_mentions: { parse: [] },
+    embeds: [
+      {
+        title: 'new media team application',
+        description: application.about,
+        color: MEDIA_EMBED_COLOR,
+        fields,
+        footer: { text: 'yopi · media team application' },
+        timestamp: submittedAt,
+      },
+    ],
+  };
+}
+
+async function handleMediaApplication(
+  request: Request,
+  env: Env,
+  headers: Headers,
+): Promise<Response> {
+  const foreignOrigin = rejectForeignOrigin(request, env, headers);
+  if (foreignOrigin) return foreignOrigin;
+
+  let body: Record<string, unknown>;
+  try {
+    const parsed: unknown = await request.json();
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return json({ ok: false, error: 'invalid_json' }, 400, headers);
+    }
+    body = parsed as Record<string, unknown>;
+  } catch {
+    return json({ ok: false, error: 'invalid_json' }, 400, headers);
+  }
+
+  const handle = typeof body.handle === 'string' ? body.handle.trim().replace(/^@+/, '') : '';
+  if (!handle) return json({ ok: false, error: 'invalid_username' }, 400, headers);
+
+  const rawPlatforms: unknown[] = Array.isArray(body.platforms) ? body.platforms : [];
+  const platforms = MEDIA_PLATFORMS.filter((platform) => rawPlatforms.includes(platform));
+  const readText = (value: unknown): string => (typeof value === 'string' ? value.trim() : '');
+  const tiktok = readText(body.tiktok);
+  const instagram = readText(body.instagram);
+  const example = readText(body.example);
+  const about = readText(body.about);
+
+  const needsTiktok = platforms.includes('tiktok');
+  const needsInstagram = platforms.includes('instagram');
+  const valid =
+    platforms.length > 0 &&
+    tiktok.length <= MAX_MEDIA_PROFILE_LENGTH &&
+    instagram.length <= MAX_MEDIA_PROFILE_LENGTH &&
+    example.length <= MAX_MEDIA_EXAMPLE_LENGTH &&
+    (!example || /^https?:\/\/\S+$/i.test(example)) &&
+    about.length >= MIN_MEDIA_ABOUT_LENGTH &&
+    about.length <= MAX_MEDIA_ABOUT_LENGTH &&
+    (!needsTiktok || tiktok.length > 0) &&
+    (!needsInstagram || instagram.length > 0);
+  if (!valid) {
+    return json({ ok: false, error: 'invalid_application' }, 400, headers);
+  }
+
+  const token = getBotToken(env);
+  if (!token) {
+    console.warn('media_missing_token');
+    return json({ ok: false, error: 'media_unavailable' }, 503, headers);
+  }
+
+  const applicant = await resolveApplicant(env, token, handle, 'media_unavailable', headers);
+  if ('response' in applicant) return applicant.response;
+  const userId = applicant.user.id;
+  const username = applicant.user.username;
+  const cooldown = await checkCooldown(
+    request,
+    userId,
+    MEDIA_COOLDOWN_PREFIX,
+    MEDIA_IP_COOLDOWN_PREFIX,
+    MEDIA_COOLDOWN_SECONDS,
+    MEDIA_IP_COOLDOWN_SECONDS,
+  );
+  if (cooldown.retryAfter > 0) {
+    return tooManyResponse('too_many_applications', cooldown.retryAfter, headers);
+  }
+
+  const from = `@${username} · ${userId}`;
+  const message = mediaApplicationPayload(
+    {
+      platforms,
+      tiktok: needsTiktok ? tiktok : '',
+      instagram: needsInstagram ? instagram : '',
+      example,
+      about,
+    },
+    from,
+    new Date().toISOString(),
+  );
+  const delivered = await deliverStaffMessage(
+    env,
+    token,
+    message,
+    env.MEDIA_CHANNEL_ID,
+    env.MEDIA_RECIPIENT_IDS,
+  );
+  if (!delivered) {
+    return json({ ok: false, error: 'delivery_failed' }, 502, headers);
+  }
+
+  await saveCooldown(cooldown, MEDIA_COOLDOWN_SECONDS, MEDIA_IP_COOLDOWN_SECONDS);
   return json({ ok: true }, 200, headers);
 }
 
@@ -785,6 +1018,14 @@ export default {
       return json({ ok: false, error: 'method_not_allowed' }, 405, headers);
     }
 
+    if (url.pathname === '/media') {
+      if (request.method === 'POST') {
+        return handleMediaApplication(request, env, headers);
+      }
+      headers.set('Allow', 'POST, OPTIONS');
+      return json({ ok: false, error: 'method_not_allowed' }, 405, headers);
+    }
+
     if (request.method !== 'GET' && request.method !== 'HEAD') {
       return json({ ok: false, error: 'method_not_allowed' }, 405, headers);
     }
@@ -795,7 +1036,7 @@ export default {
 
     if (url.pathname === '/') {
       return json(
-        { ok: true, service: 'yopi live api', endpoints: ['/live', '/resolve', '/santa', '/health'] },
+        { ok: true, service: 'yopi live api', endpoints: ['/live', '/resolve', '/santa', '/media', '/health'] },
         200,
         headers,
       );

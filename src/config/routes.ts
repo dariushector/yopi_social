@@ -51,6 +51,12 @@ export const SITE_ROUTES: SiteRoute[] = [
     description: 'apply for mod on the yopi discord.',
   },
   {
+    path: '/media',
+    label: 'media',
+    title: 'media team application · yopi',
+    description: 'apply for the yopi media team and post on tiktok or instagram.',
+  },
+  {
     path: '/appeals',
     label: 'appeals',
     title: 'ban appeal · yopi',

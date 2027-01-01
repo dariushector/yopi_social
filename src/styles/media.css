@@ -1,0 +1,124 @@
+/* ============================================================================
+ * MediaPortal (#media) — media team application
+ * Uses the shared design tokens; the form reuses the forms.css classes.
+ * ============================================================================ */
+
+.media-header-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.media-main-card {
+  border-top: 3px solid var(--accent-brown);
+}
+
+.media-side-icon {
+  color: var(--accent-brown);
+}
+
+.media-platform-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.media-platform-option {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background-color: var(--bg-page);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  transition:
+    border-color var(--transition-fast),
+    background-color var(--transition-fast);
+}
+
+.media-platform-option:hover {
+  border-color: var(--border-strong);
+}
+
+.media-platform-option-on {
+  border-color: var(--accent-brown);
+  background-color: var(--accent-brown-soft);
+}
+
+.media-platform-input {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--accent-brown);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.media-platform-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border);
+  color: var(--text-primary);
+}
+
+.media-platform-option-on .media-platform-icon {
+  background-color: var(--bg-surface);
+  border-color: var(--border-strong);
+}
+
+.media-platform-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.media-platform-name {
+  font-size: 0.92rem;
+  font-weight: 700;
+  line-height: 1.3;
+  color: var(--text-primary);
+}
+
+.media-platform-sub {
+  font-size: 0.78rem;
+  line-height: 1.35;
+  color: var(--text-secondary);
+}
+
+.media-platform-fields {
+  animation: fadeUp 180ms ease-out;
+}
+
+.media-platform-fields-single {
+  grid-template-columns: 1fr;
+}
+
+.media-about-count {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.media-about-input {
+  min-height: 128px;
+}
+
+.media-result-icon {
+  background-color: var(--accent-brown-soft);
+  color: var(--accent-brown);
+  border: 1px solid var(--accent-brown);
+}
+
+@media (max-width: 640px) {
+  .media-platform-grid {
+    grid-template-columns: 1fr;
+  }
+}

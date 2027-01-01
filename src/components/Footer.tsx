@@ -54,6 +54,7 @@ export function Footer() {
             <h2 className="footer-heading">server</h2>
             <ul className="footer-links">
               <li><Link to="/apply" className="footer-link">mod application</Link></li>
+              <li><Link to="/media" className="footer-link">media team</Link></li>
               <li><Link to="/appeals" className="footer-link">ban appeal</Link></li>
               <li><Link to="/rules" className="footer-link">rules</Link></li>
               <li><Link to="/team" className="footer-link">team</Link></li>
