@@ -56,6 +56,13 @@ npm run test:run
 npm run build
 ```
 
+if you touch `forms-worker/`:
+
+```bash
+npm --prefix forms-worker run typecheck
+npm --prefix forms-worker run test:run
+```
+
 ## commit & payload notes
 
 - keep **formatting-only changes** in their own commit so diffs stay easy to review.

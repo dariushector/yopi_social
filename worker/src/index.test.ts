@@ -18,6 +18,8 @@ type TestEnv = {
   SANTA_CHANNEL_ID?: string;
   SANTA_RECIPIENT_IDS?: string;
   SANTA_CLOSES_AT?: string;
+  MEDIA_CHANNEL_ID?: string;
+  MEDIA_RECIPIENT_IDS?: string;
 };
 
 interface StoredCacheEntry {
@@ -183,7 +185,7 @@ describe('worker routes', () => {
     expect(await response.json()).toEqual({
       ok: true,
       service: 'yopi live api',
-      endpoints: ['/live', '/resolve', '/santa', '/health'],
+      endpoints: ['/live', '/resolve', '/santa', '/media', '/health'],
     });
   });
 
@@ -921,5 +923,373 @@ describe('worker routes', () => {
     expect(requestedUrls).toEqual([
       'https://discord.com/api/v10/guilds/100000000000000001/members/search?query=alice&limit=1000',
     ]);
+  });
+
+  it('GET /media returns 405 method_not_allowed with Allow header', async () => {
+    const response = await worker.fetch(new Request('https://api.yopi.social/media'), BASE_ENV);
+    expect(response.status).toBe(405);
+    expect(response.headers.get('Allow')).toBe('POST, OPTIONS');
+    expect(await response.json()).toEqual({ ok: false, error: 'method_not_allowed' });
+  });
+
+  it('POST /media returns 403 forbidden_origin for disallowed Origin', async () => {
+    const response = await worker.fetch(
+      new Request('https://api.yopi.social/media', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://evil.example',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ handle: 'alice' }),
+      }),
+      BASE_ENV,
+    );
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ ok: false, error: 'forbidden_origin' });
+  });
+
+  it('POST /media returns 413 payload_too_large for Content-Length and chunked stream > 8192 bytes', async () => {
+    const oversized = JSON.stringify({
+      handle: 'alice',
+      platforms: ['tiktok'],
+      tiktok: '@alice',
+      about: 'a'.repeat(9000),
+    });
+
+    const withLength = await worker.fetch(
+      new Request('https://api.yopi.social/media', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://yopi.social',
+          'Content-Type': 'application/json',
+          'Content-Length': String(new TextEncoder().encode(oversized).byteLength),
+        },
+        body: oversized,
+      }),
+      BASE_ENV,
+    );
+    expect(withLength.status).toBe(413);
+    expect(await withLength.json()).toEqual({ ok: false, error: 'payload_too_large' });
+
+    const chunk = new TextEncoder().encode('x'.repeat(2500));
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let i = 0; i < 4; i += 1) {
+          controller.enqueue(chunk);
+        }
+        controller.close();
+      },
+    });
+    const chunkedInit = {
+      method: 'POST',
+      headers: {
+        Origin: 'https://yopi.social',
+        'Content-Type': 'application/json',
+      },
+      body: stream,
+      duplex: 'half',
+    } as RequestInit;
+    const streamed = await worker.fetch(new Request('https://api.yopi.social/media', chunkedInit), BASE_ENV);
+    expect(streamed.status).toBe(413);
+    expect(await streamed.json()).toEqual({ ok: false, error: 'payload_too_large' });
+  });
+
+  it('POST /media validates JSON shape and application fields', async () => {
+    const badPayloads: Array<{ body: string; error: string }> = [
+      { body: '{not-json', error: 'invalid_json' },
+      { body: '[]', error: 'invalid_json' },
+      { body: JSON.stringify({ handle: '   ' }), error: 'invalid_username' },
+      {
+        body: JSON.stringify({
+          handle: 'alice',
+          platforms: [],
+          about: 'i make great edits and recaps for discord servers.',
+        }),
+        error: 'invalid_application',
+      },
+      {
+        body: JSON.stringify({
+          handle: 'alice',
+          platforms: ['tiktok'],
+          tiktok: '',
+          about: 'i make great edits and recaps for discord servers.',
+        }),
+        error: 'invalid_application',
+      },
+      {
+        body: JSON.stringify({
+          handle: 'alice',
+          platforms: ['tiktok'],
+          tiktok: '@alice',
+          example: 'not-a-url',
+          about: 'i make great edits and recaps for discord servers.',
+        }),
+        error: 'invalid_application',
+      },
+      {
+        body: JSON.stringify({
+          handle: 'alice',
+          platforms: ['instagram'],
+          instagram: '@alice',
+          about: 'too short',
+        }),
+        error: 'invalid_application',
+      },
+    ];
+
+    for (const item of badPayloads) {
+      const response = await worker.fetch(
+        new Request('https://api.yopi.social/media', {
+          method: 'POST',
+          headers: {
+            Origin: 'https://yopi.social',
+            'Content-Type': 'application/json',
+          },
+          body: item.body,
+        }),
+        BASE_ENV,
+      );
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ ok: false, error: item.error });
+    }
+  });
+
+  it('POST /media returns 503 media_unavailable when DISCORD_BOT_TOKEN is missing', async () => {
+    const envWithoutToken: TestEnv = { ...BASE_ENV, DISCORD_BOT_TOKEN: '' };
+    const response = await worker.fetch(
+      new Request('https://api.yopi.social/media', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://yopi.social',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          handle: 'alice',
+          platforms: ['tiktok'],
+          tiktok: '@alice',
+          about: 'i make minecraft edits and event recaps for yopi.',
+        }),
+      }),
+      envWithoutToken,
+    );
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ ok: false, error: 'media_unavailable' });
+  });
+
+  it('POST /media enforces pre-lookup IP burst limit before calling Discord', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.includes('/members/search')) return jsonResponse([]);
+      if (url.includes('/bans?')) return jsonResponse([]);
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    globalThis.fetch = fetchMock as typeof fetch;
+
+    for (let i = 0; i < 15; i += 1) {
+      const res = await worker.fetch(
+        new Request('https://api.yopi.social/media', {
+          method: 'POST',
+          headers: {
+            Origin: 'https://yopi.social',
+            'Content-Type': 'application/json',
+            'CF-Connecting-IP': '198.51.100.42',
+          },
+          body: JSON.stringify({
+            handle: `missing${i}`,
+            platforms: ['tiktok'],
+            tiktok: '@alice',
+            about: 'i make minecraft edits and event recaps for yopi.',
+          }),
+        }),
+        BASE_ENV,
+      );
+      expect(res.status).toBe(404);
+    }
+
+    const callsBeforeBurst = fetchMock.mock.calls.length;
+    const blocked = await worker.fetch(
+      new Request('https://api.yopi.social/media', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://yopi.social',
+          'Content-Type': 'application/json',
+          'CF-Connecting-IP': '198.51.100.42',
+        },
+        body: JSON.stringify({
+          handle: 'missing99',
+          platforms: ['tiktok'],
+          tiktok: '@alice',
+          about: 'i make minecraft edits and event recaps for yopi.',
+        }),
+      }),
+      BASE_ENV,
+    );
+    expect(blocked.status).toBe(429);
+    expect(blocked.headers.get('Retry-After')).toBeTruthy();
+    expect(await blocked.json()).toMatchObject({ ok: false, error: 'too_many_applications' });
+    expect(fetchMock).toHaveBeenCalledTimes(callsBeforeBurst);
+  });
+
+  it('POST /media delivers to MEDIA_CHANNEL_ID, falls back to DM, and enforces cooldowns', async () => {
+    let postedBody: Record<string, unknown> | null = null;
+    const postedUrls: string[] = [];
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.includes('/members/search')) {
+        return jsonResponse([{ user: { id: '123456789012345678', username: 'alice' } }]);
+      }
+      if (url.includes('/messages')) {
+        postedUrls.push(url);
+        postedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        return jsonResponse({ id: '999999999999999999' });
+      }
+      if (url.endsWith('/users/@me/channels')) {
+        return jsonResponse({ id: '888888888888888888' });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    }) as typeof fetch;
+
+    const channelEnv: TestEnv = {
+      ...BASE_ENV,
+      MEDIA_CHANNEL_ID: '777777777777777777',
+    };
+
+    const payload = {
+      handle: 'alice',
+      platforms: ['tiktok', 'instagram'],
+      tiktok: '@alice.tt',
+      instagram: '@alice.ig',
+      example: 'https://tiktok.com/@alice/video/1',
+      about: 'i make minecraft edits and event recaps for yopi.',
+    };
+
+    const first = await worker.fetch(
+      new Request('https://api.yopi.social/media', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://yopi.social',
+          'Content-Type': 'application/json',
+          'CF-Connecting-IP': '198.51.100.10',
+        },
+        body: JSON.stringify(payload),
+      }),
+      channelEnv,
+    );
+    expect(first.status).toBe(200);
+    expect(await first.json()).toEqual({ ok: true });
+    expect(postedUrls[0]).toBe('https://discord.com/api/v10/channels/777777777777777777/messages');
+    expect(postedBody).toMatchObject({ allowed_mentions: { parse: [] } });
+
+    const ipCooldown = await worker.fetch(
+      new Request('https://api.yopi.social/media', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://yopi.social',
+          'Content-Type': 'application/json',
+          'CF-Connecting-IP': '198.51.100.10',
+        },
+        body: JSON.stringify(payload),
+      }),
+      channelEnv,
+    );
+    expect(ipCooldown.status).toBe(429);
+    expect(ipCooldown.headers.get('Retry-After')).toBeTruthy();
+    expect(await ipCooldown.json()).toMatchObject({ ok: false, error: 'too_many_applications' });
+
+    const userCooldown = await worker.fetch(
+      new Request('https://api.yopi.social/media', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://yopi.social',
+          'Content-Type': 'application/json',
+          'CF-Connecting-IP': '198.51.100.11',
+        },
+        body: JSON.stringify(payload),
+      }),
+      channelEnv,
+    );
+    expect(userCooldown.status).toBe(429);
+    expect(await userCooldown.json()).toMatchObject({ ok: false, error: 'too_many_applications' });
+
+    __resetMemoryLimitsForTests();
+    const dmEnv: TestEnv = {
+      ...BASE_ENV,
+      MEDIA_RECIPIENT_IDS: '666666666666666666',
+    };
+    const dmResponse = await worker.fetch(
+      new Request('https://api.yopi.social/media', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://yopi.social',
+          'Content-Type': 'application/json',
+          'CF-Connecting-IP': '198.51.100.12',
+        },
+        body: JSON.stringify(payload),
+      }),
+      dmEnv,
+    );
+    expect(dmResponse.status).toBe(200);
+    expect(postedUrls[1]).toBe('https://discord.com/api/v10/channels/888888888888888888/messages');
+  });
+
+  it('POST /media rolls back cooldowns after 502 delivery_failed so retry succeeds', async () => {
+    let deliveryAttempts = 0;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.includes('/members/search')) {
+        return jsonResponse([{ user: { id: '123456789012345678', username: 'alice' } }]);
+      }
+      if (url.includes('/messages')) {
+        deliveryAttempts += 1;
+        if (deliveryAttempts === 1) return jsonResponse({ message: 'error' }, 500);
+        return jsonResponse({ id: '999999999999999999' });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    }) as typeof fetch;
+
+    const env: TestEnv = {
+      ...BASE_ENV,
+      MEDIA_CHANNEL_ID: '777777777777777777',
+    };
+
+    const body = JSON.stringify({
+      handle: 'alice',
+      platforms: ['tiktok'],
+      tiktok: '@alice',
+      about: 'i make minecraft edits and event recaps for yopi.',
+    });
+
+    const first = await worker.fetch(
+      new Request('https://api.yopi.social/media', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://yopi.social',
+          'Content-Type': 'application/json',
+          'CF-Connecting-IP': '198.51.100.99',
+        },
+        body,
+      }),
+      env,
+    );
+    expect(first.status).toBe(502);
+    expect(await first.json()).toEqual({ ok: false, error: 'delivery_failed' });
+
+    const retry = await worker.fetch(
+      new Request('https://api.yopi.social/media', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://yopi.social',
+          'Content-Type': 'application/json',
+          'CF-Connecting-IP': '198.51.100.99',
+        },
+        body,
+      }),
+      env,
+    );
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toEqual({ ok: true });
+    expect(deliveryAttempts).toBe(2);
   });
 });
